@@ -2,7 +2,7 @@
 
 Aegis GateKeeper is a secure, privacy-first, and highly accessible real-time operational decision engine designed for tournament volunteers at stadium entry turnstiles during the FIFA World Cup 2026.
 
-**Live demo:** [https://aegis-gatekeeper-59191111914.us-central1.run.app/](https://aegis-gatekeeper-59191111914.us-central1.run.app/)
+**Live demo:** https://aqib85385-svg.github.io/aegis-gatekeeper/
 
 ---
 
