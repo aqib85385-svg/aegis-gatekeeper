@@ -4,7 +4,9 @@ import react from '@vitejs/plugin-react'
 
 // https://vite.dev/config/
 export default defineConfig({
-  base: '/aegis-gatekeeper/',
+  base: process.env.AMPLIFY_BUILD === 'true'
+  ? '/'
+  : '/aegis-gatekeeper/',
   plugins: [react()],
   build: {
     rollupOptions: {
