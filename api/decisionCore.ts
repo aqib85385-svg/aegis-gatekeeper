@@ -1,17 +1,8 @@
-```ts
 import { formatError, type FormattedError } from './errorHelper.js';
-import {
-  buildPromptParts,
-  type TelemetryData,
-  type GeminiPart
-} from './promptBuilder.js';
+import { buildPromptParts, type TelemetryData, type GeminiPart } from './promptBuilder.js';
 import { logger } from './logger.js';
-import {
-  BedrockRuntimeClient,
-  ConverseCommand
-} from '@aws-sdk/client-bedrock-runtime';
 
-const CACHE_TTL_MS = 5 * 60 * 1000;
+const CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
 
 export interface DecisionResponse {
   status: 'ALLOW' | 'REVIEW' | 'DENY';
@@ -40,27 +31,13 @@ export interface ProcessDecisionResult {
 
 function hashString(str: string | undefined): string {
   if (!str) return 'empty';
-
   let hash = 0;
-
   for (let i = 0; i < str.length; i++) {
     const char = str.charCodeAt(i);
     hash = (hash << 5) - hash + char;
     hash |= 0;
   }
-
   return hash.toString(16);
-}
-
-function getCacheKey(
-  image: string | undefined,
-  text: string | undefined,
-  telemetry: TelemetryData | undefined
-): string {
-  const imageHash = hashString(image);
-  const textHash = hashString(text);
-
-  return `${textHash}:${imageHash}:${telemetry?.queueMinutes ?? 0}:${telemetry?.timeToKickoff ?? 0}`;
 }
 
 function getCachedResponse(
@@ -68,22 +45,23 @@ function getCachedResponse(
   text: string | undefined,
   telemetry: TelemetryData | undefined
 ): DecisionResponse | null {
-  const key = getCacheKey(image, text, telemetry);
+  const imageHash = hashString(image);
+  const textHash = hashString(text);
+  const key = `${textHash}:${imageHash}:${telemetry?.queueMinutes ?? 0}:${telemetry?.timeToKickoff ?? 0}`;
+
   const now = Date.now();
 
-  const entry = requestCache.get(key);
+  if (requestCache.has(key)) {
+    const entry = requestCache.get(key);
 
-  if (!entry) {
-    return null;
+    if (entry && now - entry.timestamp < CACHE_TTL_MS) {
+      logger.info('cache_hit', key);
+      return entry.response;
+    } else {
+      logger.info('cache_expired', key);
+      requestCache.delete(key);
+    }
   }
-
-  if (now - entry.timestamp < CACHE_TTL_MS) {
-    logger.info('cache_hit', key);
-    return entry.response;
-  }
-
-  logger.info('cache_expired', key);
-  requestCache.delete(key);
 
   return null;
 }
@@ -94,7 +72,9 @@ function setCachedResponse(
   telemetry: TelemetryData | undefined,
   response: DecisionResponse
 ): void {
-  const key = getCacheKey(image, text, telemetry);
+  const imageHash = hashString(image);
+  const textHash = hashString(text);
+  const key = `${textHash}:${imageHash}:${telemetry?.queueMinutes ?? 0}:${telemetry?.timeToKickoff ?? 0}`;
 
   if (requestCache.size >= 500) {
     const firstKey = requestCache.keys().next().value;
@@ -112,6 +92,7 @@ function setCachedResponse(
   logger.info('cache_set', key);
 }
 
+// Expired entries cleanup timer
 if (typeof setInterval !== 'undefined') {
   const interval = setInterval(() => {
     const now = Date.now();
@@ -128,21 +109,49 @@ if (typeof setInterval !== 'undefined') {
   }
 }
 
+interface GeminiCandidate {
+  content?: {
+    parts?: Array<{
+      text?: string;
+    }>;
+  };
+}
+
+interface GeminiApiResponse {
+  candidates?: GeminiCandidate[];
+}
+
+async function fetchGeminiOnce(
+  url: string,
+  apiKey: string,
+  parts: GeminiPart[],
+  signal: AbortSignal
+): Promise<Response> {
+  return fetch(url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-goog-api-key': apiKey
+    },
+    body: JSON.stringify({
+      contents: [{ parts }],
+      generationConfig: {
+        responseMimeType: 'application/json'
+      }
+    }),
+    signal
+  });
+}
+
 type ValidationResult =
-  | {
-      success: true;
-      region: string;
-      modelId: string;
-    }
-  | {
-      success: false;
-      error: ProcessDecisionResult;
-    };
+  | { success: true; apiKey: string }
+  | { success: false; error: ProcessDecisionResult };
 
 function validateRequest(
   image: string | undefined,
   platformName: string
 ): ValidationResult {
+  // Base64 payload structure checks to prevent malformed requests
   if (
     image &&
     (
@@ -164,24 +173,23 @@ function validateRequest(
     };
   }
 
-  const region = process.env.AWS_REGION;
-  const modelId = process.env.BEDROCK_MODEL_ID;
+  const apiKey = process.env.GEMINI_API_KEY;
 
-  logger.info('bedrock_config_status', {
-    region: region || 'missing',
-    modelId: modelId || 'missing'
+  logger.info('api_key_status', {
+    exists: !!apiKey,
+    length: apiKey ? apiKey.length : 0
   });
 
-  if (!region || !modelId) {
-    logger.error('missing_bedrock_config');
+  if (!apiKey) {
+    logger.error('missing_api_key');
 
     return {
       success: false,
       error: {
         status: 500,
         data: formatError(
-          `Amazon Bedrock is not configured on ${platformName}.`,
-          'AWS_REGION or BEDROCK_MODEL_ID is undefined or empty.'
+          `API Key not configured on ${platformName}.`,
+          'Environment variable GEMINI_API_KEY is undefined or empty.'
         )
       }
     };
@@ -189,156 +197,101 @@ function validateRequest(
 
   return {
     success: true,
-    region,
-    modelId
+    apiKey
   };
 }
 
-interface BedrockTextContent {
-  text: string;
-}
-
-interface BedrockImageContent {
-  image: {
-    format: 'jpeg' | 'png' | 'webp';
-    source: {
-      bytes: Uint8Array;
-    };
-  };
-}
-
-type BedrockContent =
-  | BedrockTextContent
-  | BedrockImageContent;
-
-function convertPartsToBedrockContent(
-  parts: GeminiPart[]
-): BedrockContent[] {
-  const content: BedrockContent[] = [];
-
-  for (const part of parts) {
-    if ('text' in part && typeof part.text === 'string') {
-      content.push({
-        text: part.text
-      });
-
-      continue;
-    }
-
-    if ('inlineData' in part && part.inlineData?.data) {
-      const mimeType = part.inlineData.mimeType;
-
-      let format: 'jpeg' | 'png' | 'webp' = 'jpeg';
-
-      if (mimeType === 'image/png') {
-        format = 'png';
-      } else if (mimeType === 'image/webp') {
-        format = 'webp';
-      }
-
-      const binaryString = atob(part.inlineData.data);
-      const bytes = new Uint8Array(binaryString.length);
-
-      for (let i = 0; i < binaryString.length; i++) {
-        bytes[i] = binaryString.charCodeAt(i);
-      }
-
-      content.push({
-        image: {
-          format,
-          source: {
-            bytes
-          }
-        }
-      });
-    }
-  }
-
-  return content;
-}
-
-async function fetchDecisionFromBedrock(
+async function fetchDecisionFromGemini(
+  url: string,
+  apiKey: string,
   parts: GeminiPart[],
-  region: string,
-  modelId: string,
   signal: AbortSignal
-): Promise<DecisionResponse> {
-  const client = new BedrockRuntimeClient({
-    region
-  });
-
-  const content = convertPartsToBedrockContent(parts);
-
-  const command = new ConverseCommand({
-    modelId,
-    messages: [
-      {
-        role: 'user',
-        content
-      }
-    ],
-    inferenceConfig: {
-      maxTokens: 512,
-      temperature: 0.2
-    }
-  });
-
-  const responsePromise = client.send(command);
-
-  const response = await Promise.race([
-    responsePromise,
-    new Promise<never>((_, reject) => {
-      if (signal.aborted) {
-        reject(new Error('Bedrock request timed out'));
-        return;
-      }
-
-      signal.addEventListener(
-        'abort',
-        () => reject(new Error('Bedrock request timed out')),
-        { once: true }
-      );
-    })
-  ]);
-
-  const modelText = response.output?.message?.content
-    ?.find((item) => 'text' in item && typeof item.text === 'string');
-
-  if (!modelText || !('text' in modelText)) {
-    throw new Error('Empty response from Amazon Bedrock');
-  }
-
-  const rawText = modelText.text.trim();
-
-  logger.info(
-    'bedrock_response_received',
-    rawText.substring(0, 100) + '...'
+): Promise<Response> {
+  let response = await fetchGeminiOnce(
+    url,
+    apiKey,
+    parts,
+    signal
   );
 
-  let decisionData: DecisionResponse;
+  if (response.status >= 500) {
+    logger.warn('transient_upstream_error', response.status);
 
-  try {
-    decisionData = JSON.parse(rawText) as DecisionResponse;
-  } catch (error) {
-    logger.error(
-      'bedrock_json_parse_error',
-      error instanceof Error ? error.message : String(error)
+    response = await fetchGeminiOnce(
+      url,
+      apiKey,
+      parts,
+      signal
     );
-
-    throw new Error('Amazon Bedrock returned invalid JSON');
   }
 
-  if (
-    !decisionData ||
-    !['ALLOW', 'REVIEW', 'DENY'].includes(decisionData.status) ||
-    typeof decisionData.action !== 'string' ||
-    typeof decisionData.explanation !== 'string' ||
-    typeof decisionData.translation !== 'string'
-  ) {
-    throw new Error('Amazon Bedrock returned an invalid decision structure');
+  return response;
+}
+
+async function parseGeminiResponse(
+  response: Response,
+  image: string | undefined,
+  text: string | undefined,
+  telemetry: TelemetryData | undefined
+): Promise<ProcessDecisionResult> {
+  if (!response.ok) {
+    const errText = await response.text();
+
+    logger.error('upstream_api_error', errText);
+
+    return {
+      status: response.status,
+      data: formatError(
+        'Upstream model service error',
+        `Upstream returned status ${response.status}: ${errText}`
+      )
+    };
   }
 
-  return decisionData;
+  const result =
+    (await response.json()) as GeminiApiResponse;
+
+  logger.info('json_parsed_successfully');
+
+  const modelText =
+    result.candidates?.[0]?.content?.parts?.[0]?.text;
+
+  logger.info(
+    'extracted_model_text',
+    modelText
+      ? modelText.substring(0, 100) + '...'
+      : 'undefined'
+  );
+
+  if (!modelText) {
+    logger.error('empty_model_response');
+
+    throw new Error(
+      'Empty response from model candidate'
+    );
+  }
+
+  const decisionData =
+    JSON.parse(modelText.trim()) as DecisionResponse;
+
+  logger.info(
+    'decision_parsed',
+    {
+      status: decisionData.status
+    }
+  );
+
+  setCachedResponse(
+    image,
+    text,
+    telemetry,
+    decisionData
+  );
+
+  return {
+    status: 200,
+    data: decisionData
+  };
 }
 
 export async function processDecision(
@@ -348,11 +301,12 @@ export async function processDecision(
   const { image, text, telemetry } = body || {};
 
   // 1. Cache lookup
-  const cachedResponse = getCachedResponse(
-    image,
-    text,
-    telemetry
-  );
+  const cachedResponse =
+    getCachedResponse(
+      image,
+      text,
+      telemetry
+    );
 
   if (cachedResponse) {
     return {
@@ -361,66 +315,62 @@ export async function processDecision(
     };
   }
 
-  // 2. Input validation and Bedrock configuration
-  const validation = validateRequest(
-    image,
-    platformName
-  );
+  // 2-3. Input validation & API key check
+  const validation =
+    validateRequest(
+      image,
+      platformName
+    );
 
   if (!validation.success) {
     return validation.error;
   }
 
-  // 3. Timeout controller
-  const controller = new AbortController();
+  // 4. AbortController + 10s timeout created
+  const controller =
+    new AbortController();
 
-  const timeoutId = setTimeout(() => {
-    controller.abort();
-  }, 10000);
+  const timeoutId =
+    setTimeout(
+      () => controller.abort(),
+      10000
+    );
 
   try {
-    // 4. Build existing Aegis prompt
-    const parts = buildPromptParts(
-      text,
-      telemetry,
-      image
-    );
+    const parts =
+      buildPromptParts(
+        text,
+        telemetry,
+        image
+      );
+
+    const geminiUrl =
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent';
 
     logger.info(
-      'fetching_bedrock_model',
-      validation.modelId
+      'fetching_gemini_url',
+      geminiUrl
     );
 
-    // 5. Send request to Amazon Bedrock
-    const decisionData = await fetchDecisionFromBedrock(
-      parts,
-      validation.region,
-      validation.modelId,
-      controller.signal
-    );
+    // 5. Fetch decision
+    const response =
+      await fetchDecisionFromGemini(
+        geminiUrl,
+        validation.apiKey,
+        parts,
+        controller.signal
+      );
 
+    // 6. Clear timeout after response
     clearTimeout(timeoutId);
 
-    // 6. Cache successful decision
-    setCachedResponse(
+    // 7-9. Parse response, cache, return
+    return await parseGeminiResponse(
+      response,
       image,
       text,
-      telemetry,
-      decisionData
+      telemetry
     );
-
-    // 7. Return decision
-    logger.info(
-      'decision_parsed',
-      {
-        status: decisionData.status
-      }
-    );
-
-    return {
-      status: 200,
-      data: decisionData
-    };
   } catch (error) {
     clearTimeout(timeoutId);
 
@@ -451,4 +401,3 @@ export async function processDecision(
     };
   }
 }
-```
