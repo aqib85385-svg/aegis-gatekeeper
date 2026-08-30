@@ -1,4 +1,3 @@
-```json
 {
   "name": "aegis-gatekeeper",
   "private": true,
@@ -22,20 +21,19 @@
   },
   "devDependencies": {
     "@axe-core/playwright": "^4.12.1",
-    "@playwright/test": "^1.61.1",
-    "@testing-library/react": "^16.3.2",
+    "@playwright/test": "^1.61.0",
+    "@testing-library/react": "^16.3.0",
     "@types/compression": "^1.8.1",
-    "@types/node": "^24.13.2",
-    "@types/react": "^19.2.17",
-    "@types/react-dom": "^19.2.3",
-    "@vitejs/plugin-react": "^6.0.3",
-    "@vitest/coverage-v8": "^4.1.10",
-    "happy-dom": "^20.10.6",
-    "lighthouse": "^13.4.0",
-    "oxlint": "^1.71.0",
+    "@types/node": "^24.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^6.0.0",
+    "@vitest/coverage-v8": "^4.0.0",
+    "happy-dom": "^20.0.0",
+    "lighthouse": "^13.0.0",
+    "oxlint": "^1.0.0",
     "typescript": "~6.0.2",
-    "vite": "^8.1.1",
-    "vitest": "^4.1.10"
+    "vite": "^8.0.0",
+    "vitest": "^4.0.0"
   }
 }
-```
