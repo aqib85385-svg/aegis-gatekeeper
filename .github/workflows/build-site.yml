@@ -21,7 +21,9 @@ jobs:
         run: npm ci
 
       - name: Build site
-        run: npm run build -- --base=/
+        env:
+          AMPLIFY_BUILD: "true"
+        run: npm run build
 
       - name: Create AWS deployment ZIP
         run: |
