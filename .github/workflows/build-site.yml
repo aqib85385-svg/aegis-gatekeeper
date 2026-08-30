@@ -1,0 +1,35 @@
+name: Build Aegis Site
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build site
+        run: npm run build -- --base=/
+
+      - name: Create AWS deployment ZIP
+        run: |
+          cd dist
+          zip -r ../aegis-site.zip .
+
+      - name: Upload AWS deployment ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: aegis-site
+          path: aegis-site.zip
